@@ -1,4 +1,8 @@
 **/bin/
 **/obj/
 MailService.Api/.env
+# Generated API-key file is machine-local and must not be committed.
+**/api-keys.json
+# Serilog local diagnostics are machine-local output and should not be committed.
+**/logs/
 .vs

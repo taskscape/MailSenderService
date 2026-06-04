@@ -1,6 +1,13 @@
 @MailService.Api_HostAddress = http://localhost:5127
 
-GET {{MailService.Api_HostAddress}}/weatherforecast/
-Accept: application/json
+POST {{MailService.Api_HostAddress}}/api/mail/send
+Content-Type: application/json
 
-###
+{
+  "apiKey": "one_key_from_api_keys_json",
+  "fromEmail": "noreply@example.com",
+  "toEmails": ["recipient@example.com"],
+  "subject": "Test message",
+  "messageType": "PlainText",
+  "plainTextBody": "Hello from MailService."
+}
