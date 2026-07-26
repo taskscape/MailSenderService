@@ -6,3 +6,5 @@ MailService.Api/.env
 # Serilog local diagnostics are machine-local output and should not be committed.
 **/logs/
 .vs
+installer/Output
+installer/publish

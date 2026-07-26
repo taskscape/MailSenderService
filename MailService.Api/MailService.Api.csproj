@@ -15,6 +15,7 @@
     <!-- MailKit remains the SMTP implementation; the version was updated to keep the SMTP provider on the current non-vulnerable package. -->
     <PackageReference Include="MailKit" Version="4.17.0" />
     <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="10.0.5" />
+    <PackageReference Include="Microsoft.OpenApi" Version="2.7.5" />
     <!-- OpenTelemetry packages keep Zipkin trace export available when Application Insights is not configured. -->
     <PackageReference Include="OpenTelemetry.Exporter.Zipkin" Version="1.15.3" />
     <PackageReference Include="OpenTelemetry.Extensions.Hosting" Version="1.15.3" />
