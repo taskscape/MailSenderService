@@ -18,8 +18,9 @@ deploys the app to IIS and configures the target site to a running state.
 - **.NET 10 SDK** (to publish the project).
 - **Inno Setup 6 or 7** (`ISCC.exe`) — download from <https://jrsoftware.org/isdl.php>.
   The build script probes these locations, in order:
-  `C:\Program Files\Inno Setup`, `C:\Program Files\Inno Setup 6`, `C:\Program Files\Inno Setup 7`
-  (or pass `-IsccPath`).
+  `C:\Program Files\Inno Setup`, `C:\Program Files\Inno Setup 6`,
+  `C:\Program Files\Inno Setup 7`, plus their `C:\Program Files (x86)`
+  equivalents (or pass `-IsccPath`).
 - On the **target server**: IIS with the Web Management tools and the
   [ASP.NET Core Hosting Bundle](https://learn.microsoft.com/aspnet/core/host-and-deploy/iis/hosting-bundle)
   for .NET 10.
@@ -43,16 +44,24 @@ The finished installer is written to `installer\Output\MailService.Api-Setup.exe
 
 ## Run the installer (on the target server)
 
-Run `MailService.Api-Setup.exe` **as administrator**. The wizard prompts for:
+Run `MailService.Api-Setup.exe` **as administrator**. The destination folder is
+both the installation directory and the IIS physical path. The wizard remembers
+the directory plus the IIS site, application pool, and binding from the previous
+successful installation.
 
-1. **IIS site name** — created if it does not exist, otherwise reconfigured.
-2. **Application pool name** — created if missing and forced to **No Managed Code**
-   (required for out-of-process ASP.NET Core hosting via ANCM).
-3. **Physical path** — the deployment folder that receives the published files and
-   becomes the site's physical path.
-4. **Site binding** — e.g. `http/*:8080:` (protocol/ip:port:host).
+Choose an installation mode after selecting the destination folder:
 
-On install the setup:
+1. **Install or update files and configure IIS** — prompts for:
+   - **IIS site name** — created if it does not exist, otherwise reconfigured.
+   - **Application pool name** — created if missing and forced to **No Managed Code**
+     (required for out-of-process ASP.NET Core hosting via ANCM).
+   - **Site binding** — e.g. `http/*:8080:` (protocol/ip:port:host).
+2. **Upgrade existing deployment files only** — copies the new published files to
+   the selected existing deployment folder and performs no IIS configuration.
+   Select this when the site's IIS configuration is already complete. Stop the
+   app pool yourself first if IIS holds files open.
+
+For the IIS-configuration mode, the installer:
 
 - Copies the published files (including `web.config`) to the chosen physical path.
 - Ensures the application pool exists and uses No Managed Code / AlwaysRunning.
@@ -61,6 +70,6 @@ On install the setup:
 - Assigns the site's root application to the chosen app pool.
 - Starts the app pool and site.
 
-> **Note:** Remember to place a valid `.env` file (`MAIL_API_KEY`, `SMTP_CONFIG_JSON`)
-> next to `MailService.Api.dll` in the physical path, and ensure the app pool identity
-> can read it. See the repository `README.md` for details.
+> **Note:** Place a valid `.env` file containing `MAIL_SENDER_CONFIG_JSON` next to
+> `MailService.Api.dll` in the physical path, and ensure the app pool identity can
+> read it. See the repository `README.md` for details.

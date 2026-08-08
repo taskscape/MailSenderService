@@ -29,7 +29,11 @@ AppId={{7B2E4C9A-3F1D-4E6B-9C0A-2D5F8A1B6E77}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppPublisher={#AppPublisher}
-DefaultDirName={autopf}\{#AppName}
+; The selected application directory is the IIS physical path as well.
+DefaultDirName={code:GetDefaultDeploymentDirectory}
+; Previous installers used {app} only for installer metadata, not deployment.
+; Restore the explicitly persisted deployment directory instead.
+UsePreviousAppDir=no
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 OutputDir={#OutputDir}
@@ -44,47 +48,82 @@ WizardStyle=modern
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]
-; Deploy the entire publish output to the user-selected IIS physical path.
-Source: "{#PublishDir}\*"; DestDir: "{code:GetIisPhysicalPath}"; \
+; Deploy the entire publish output to the selected application/IIS physical path.
+Source: "{#PublishDir}\*"; DestDir: "{app}"; \
 	Flags: recursesubdirs createallsubdirs ignoreversion
 
 [Code]
 var
+  InstallationModePage: TInputOptionWizardPage;
   IisPage: TInputQueryWizardPage;
 
-// ---- Custom wizard page: gather IIS target details --------------------------
+function GetDefaultDeploymentDirectory(Param: string): string;
+begin
+  Result := GetPreviousData(
+    'DeploymentDirectory',
+    ExpandConstant('{sd}\inetpub\{#AppName}'));
+end;
+
+function IsFilesOnlyUpgrade: Boolean;
+begin
+  Result := InstallationModePage.SelectedValueIndex = 1;
+end;
+
+function IsExistingDeployment(const Directory: string): Boolean;
+begin
+  Result := FileExists(AddBackslash(Directory) + '{#AppExeName}');
+end;
+
+// ---- Custom wizard pages: choose deployment mode and gather IIS details -----
 procedure InitializeWizard;
 begin
-  IisPage := CreateInputQueryPage(wpSelectDir,
+	InstallationModePage := CreateInputOptionPage(
+	  wpSelectDir,
+	  'Installation mode',
+	  'Choose how to update the selected deployment folder.',
+	  'The selected application directory is also the IIS physical path. Choose ' +
+	  'a files-only upgrade to preserve the IIS site, application pool, and bindings.',
+	  True,
+	  False);
+	InstallationModePage.Add('Install or update files and configure IIS.');
+	InstallationModePage.Add('Upgrade existing deployment files only (do not change IIS).');
+	if IsExistingDeployment(ExpandConstant('{app}')) then
+	  InstallationModePage.SelectedValueIndex := 1
+	else
+	  InstallationModePage.SelectedValueIndex := 0;
+
+  IisPage := CreateInputQueryPage(InstallationModePage.ID,
 	'IIS Configuration',
-	'Configure the target IIS site and deployment folder.',
-	'Specify the IIS site to configure, the application pool to use, and the ' +
-	'physical folder where the application files will be published on this server.');
+	'Configure the target IIS site.',
+	'The application directory selected earlier is used as this IIS site''s ' +
+	'physical path. Specify the IIS site, application pool, and binding to configure.');
 
   // 0: IIS site name
   IisPage.Add('IIS site name (existing or new):', False);
   // 1: Application pool name
   IisPage.Add('Application pool name (created if missing):', False);
-  // 2: Physical path
-  IisPage.Add('Physical path (deployment folder):', False);
-  // 3: Binding, e.g. http/*:8080:
+  // 2: Binding, e.g. http/*:8080:
   IisPage.Add('Site binding (protocol/ip:port:host), e.g. http/*:8080::', False);
 
-  // Sensible defaults.
-  IisPage.Values[0] := 'MailService.Api';
-  IisPage.Values[1] := 'MailService.Api';
-  IisPage.Values[2] := ExpandConstant('{sd}\inetpub\MailService.Api');
-  IisPage.Values[3] := 'http/*:8080:';
-end;
-
-function GetIisPhysicalPath(Param: string): string;
-begin
-  Result := IisPage.Values[2];
+  // Restore values entered during the prior successful installation.
+  IisPage.Values[0] := GetPreviousData('IisSiteName', '{#AppName}');
+  IisPage.Values[1] := GetPreviousData('IisApplicationPoolName', '{#AppName}');
+  IisPage.Values[2] := GetPreviousData('IisBinding', 'http/*:8080:');
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
 begin
   Result := True;
+	if CurPageID = wpSelectDir then
+	begin
+	  // Default to the safe files-only path when the chosen folder already hosts
+	  // this application. The user can still choose IIS configuration explicitly.
+	  if IsExistingDeployment(WizardDirValue) then
+		InstallationModePage.SelectedValueIndex := 1
+	  else
+		InstallationModePage.SelectedValueIndex := 0;
+	end;
+
   if CurPageID = IisPage.ID then
   begin
 	if Trim(IisPage.Values[0]) = '' then
@@ -101,11 +140,24 @@ begin
 	end;
 	if Trim(IisPage.Values[2]) = '' then
 	begin
-	  MsgBox('Please enter a physical path.', mbError, MB_OK);
+	  MsgBox('Please enter a site binding.', mbError, MB_OK);
 	  Result := False;
 	  Exit;
 	end;
   end;
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := (PageID = IisPage.ID) and IsFilesOnlyUpgrade;
+end;
+
+procedure RegisterPreviousData(PreviousDataKey: Integer);
+begin
+  SetPreviousData(PreviousDataKey, 'DeploymentDirectory', WizardDirValue);
+  SetPreviousData(PreviousDataKey, 'IisSiteName', IisPage.Values[0]);
+  SetPreviousData(PreviousDataKey, 'IisApplicationPoolName', IisPage.Values[1]);
+  SetPreviousData(PreviousDataKey, 'IisBinding', IisPage.Values[2]);
 end;
 
 // ---- IIS configuration helpers ---------------------------------------------
@@ -131,8 +183,8 @@ var
 begin
   SiteName := Trim(IisPage.Values[0]);
   PoolName := Trim(IisPage.Values[1]);
-  PhysPath := Trim(IisPage.Values[2]);
-  Binding  := Trim(IisPage.Values[3]);
+  PhysPath := WizardDirValue;
+  Binding  := Trim(IisPage.Values[2]);
 
   if not FileExists(AppCmdPath) then
   begin
@@ -174,11 +226,16 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if CurStep = ssPostInstall then
+	if (CurStep = ssPostInstall) and not IsFilesOnlyUpgrade then
 	ConfigureIis;
+end;
+
+function ShouldOpenIisManager: Boolean;
+begin
+  Result := not IsFilesOnlyUpgrade;
 end;
 
 [Run]
 ; Optional: open IIS Manager after installation.
 Filename: "{sys}\inetsrv\InetMgr.exe"; Description: "Open IIS Manager"; \
-	Flags: postinstall skipifsilent nowait skipifdoesntexist
+	Flags: postinstall skipifsilent nowait skipifdoesntexist; Check: ShouldOpenIisManager

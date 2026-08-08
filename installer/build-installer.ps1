@@ -80,7 +80,10 @@ function Resolve-Iscc {
 	$candidates = @(
 		"C:\Program Files\Inno Setup\ISCC.exe",
 		"C:\Program Files\Inno Setup 6\ISCC.exe",
-		"C:\Program Files\Inno Setup 7\ISCC.exe"
+		"C:\Program Files\Inno Setup 7\ISCC.exe",
+		"C:\Program Files (x86)\Inno Setup\ISCC.exe",
+		"C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+		"C:\Program Files (x86)\Inno Setup 7\ISCC.exe"
 	)
 	foreach ($c in $candidates) {
 		if ($c -and (Test-Path $c)) { return $c }
@@ -94,7 +97,7 @@ function Resolve-Iscc {
 
 $iscc = Resolve-Iscc -Explicit $IsccPath
 if (-not $iscc) {
-	throw "ISCC.exe (InnoSetup compiler) was not found in 'C:\Program Files\Inno Setup', 'C:\Program Files\Inno Setup 6' or 'C:\Program Files\Inno Setup 7'. Install InnoSetup from https://jrsoftware.org/isdl.php or pass -IsccPath."
+	throw "ISCC.exe (InnoSetup compiler) was not found in the standard Program Files or Program Files (x86) Inno Setup locations. Install InnoSetup from https://jrsoftware.org/isdl.php or pass -IsccPath."
 }
 Write-Host "Using InnoSetup compiler: $iscc"
 
