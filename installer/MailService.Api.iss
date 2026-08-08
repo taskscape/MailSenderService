@@ -87,10 +87,9 @@ begin
 	  False);
 	InstallationModePage.Add('Install or update files and configure IIS.');
 	InstallationModePage.Add('Upgrade existing deployment files only (do not change IIS).');
-	if IsExistingDeployment(ExpandConstant('{app}')) then
-	  InstallationModePage.SelectedValueIndex := 1
-	else
-	  InstallationModePage.SelectedValueIndex := 0;
+	// {app} is not initialized while custom pages are being created. The
+	// existing-deployment check runs after the destination page has a value.
+	InstallationModePage.SelectedValueIndex := 0;
 
   IisPage := CreateInputQueryPage(InstallationModePage.ID,
 	'IIS Configuration',
@@ -111,18 +110,21 @@ begin
   IisPage.Values[2] := GetPreviousData('IisBinding', 'http/*:8080:');
 end;
 
+procedure SetInstallationModeDefault;
+begin
+  // WizardDirValue is initialized once the destination directory page has been
+  // visited. Existing deployments should default to the non-invasive mode.
+  if IsExistingDeployment(WizardDirValue) then
+	InstallationModePage.SelectedValueIndex := 1
+  else
+	InstallationModePage.SelectedValueIndex := 0;
+end;
+
 function NextButtonClick(CurPageID: Integer): Boolean;
 begin
   Result := True;
 	if CurPageID = wpSelectDir then
-	begin
-	  // Default to the safe files-only path when the chosen folder already hosts
-	  // this application. The user can still choose IIS configuration explicitly.
-	  if IsExistingDeployment(WizardDirValue) then
-		InstallationModePage.SelectedValueIndex := 1
-	  else
-		InstallationModePage.SelectedValueIndex := 0;
-	end;
+	  SetInstallationModeDefault;
 
   if CurPageID = IisPage.ID then
   begin
@@ -145,6 +147,12 @@ begin
 	  Exit;
 	end;
   end;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if CurPageID = InstallationModePage.ID then
+	SetInstallationModeDefault;
 end;
 
 function ShouldSkipPage(PageID: Integer): Boolean;

@@ -379,6 +379,10 @@ For a shared client library, you can replace the anonymous type with a class who
 
 ## Calling from a PHP application
 
+Ready-to-run CLI senders configured for `mailservice.taskscape.com` are
+available in [C#](samples/csharp/README.md),
+[PHP](samples/php/README.md), and [Python](samples/python/README.md).
+
 Send JSON with `curl` (or any HTTP client). Encode the body with `json_encode` and set `Content-Type: application/json`.
 
 ```php
