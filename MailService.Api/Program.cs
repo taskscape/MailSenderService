@@ -9,7 +9,7 @@ using Serilog;
 var builder = WebApplication.CreateBuilder(args);
 
 Log.Logger = LocalFileLogging.CreateLogger(builder.Environment);
-builder.Logging.AddSerilog(Log.Logger, dispose: true);
+builder.Services.AddSerilog(Log.Logger, dispose: true);
 
 try
 {
