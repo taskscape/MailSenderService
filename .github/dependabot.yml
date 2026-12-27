@@ -1,0 +1,24 @@
+version: 2
+updates:
+  - package-ecosystem: nuget
+    directories:
+      - "/"
+      - "/samples/csharp"
+    schedule:
+      interval: weekly
+    groups:
+      telemetry:
+        patterns:
+          - "OpenTelemetry*"
+          - "Azure.Monitor*"
+      dotnet:
+        patterns:
+          - "Microsoft.*"
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly

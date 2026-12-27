@@ -1,111 +1,217 @@
 # MailService
 
-## What the mail sending service is
+**MailService.Api** is a small ASP.NET Core service that sends e-mail for other applications. Callers name a configured sender address; provider credentials stay on the server.
 
-This repository contains **MailService.Api**, a small ASP.NET Core app that exposes a single HTTP endpoint for sending e-mail. Incoming requests must specify a sender address, and the server looks up the provider configuration assigned to that address instead of accepting provider credentials from callers.
+- [How it works](#how-it-works)
+- [Using the API](#using-the-api)
+- [API key](#api-key)
+- [Configuration](#configuration)
+- [Operation](#operation)
+- [Development](#development)
+- [Host on IIS](#host-on-iis-windows)
+- [Upgrading from the first version](#upgrading-from-the-first-version)
 
-**Flow:**
+## How it works
 
-1. The client sends a `POST` with JSON (`Content-Type: application/json`) to `/api/mail/send`.
-2. The endpoint checks the `apiKey` against all keys in the machine-local `api-keys.json` file.
-3. It resolves `fromEmail` to a sender profile in `MAIL_SENDER_CONFIG_JSON` (each allowed sender is a key in that JSON object).
-4. It validates recipients, subject, and that the requested `messageType` has the matching body payload.
-5. **`EmailSenderService`** sends through the provider paired with that sender: **Amazon Simple Email Service**, **Azure Email Communication Service**, or **SMTP** through **MailKit**.
-6. The app always writes local Serilog files under `logs/` and can optionally export remote telemetry to Application Insights or Zipkin.
-7. Transient provider send failures are retried with Polly before the request is reported as failed.
+1. A client sends a `POST` to `/api/mail/send` with its API key.
+2. The service checks the key, the sender and the message, and stores the message in a local SQLite database, the **outbox**.
+3. A background worker sends one separate e-mail to each recipient through the provider configured for the sender: **SMTP**, **Amazon SES** or **Azure Email Communication Service**.
+4. By default the caller waits for the result. If it takes longer than 25 seconds, the caller gets `202` and delivery continues.
 
-**Typical HTTP results:**
+Messages survive restarts and provider outages. Message contents are removed from the outbox as soon as every recipient has a final result.
 
-| Status | Meaning |
-|--------|---------|
-| `200` | Success; JSON body includes a confirmation message. |
-| `401` | API key missing or wrong. |
-| `400` | Validation error (e.g. unknown `fromEmail`, empty `toEmails`, missing body). |
-| `500` | Provider or internal failure while sending (details in server logs). |
+### Retries
 
-Property names in JSON are **camelCase** (for example `fromEmail`, `toEmails`, `messageType`, `plainTextBody`).
+The outbox is the only place that repeats a delivery:
 
-## How the REST service works
+| Situation | What happens |
+|---|---|
+| Temporary failure: no connection, SMTP 4xx, throttling, HTTP 408, 429 or 5xx | Retried after 1, 2, 4, ... seconds, up to every 15 minutes, for 24 hours. A provider's `Retry-After` is respected. |
+| Rejected recipient or message | Not retried. |
+| Wrong credentials or provider settings | Fails at once when the caller waits. Retried for background messages, so that an expired password does not lose mail. |
+| Connection lost while the provider was receiving the message | **Not retried**, because the message may have been sent. The result is `Unknown`. |
 
-The API exposes one endpoint:
+After repeated failures, a sender is paused for 30 seconds at a time instead of contacting an unavailable server for every message.
 
-- `POST /api/mail/send`
+## Using the API
 
-Each request must include:
+### `POST /api/mail/send`
 
-- `apiKey`: API key that must match one value in `api-keys.json`
-- `fromEmail`: sender e-mail address that must exist in `MAIL_SENDER_CONFIG_JSON`
-- `toEmails`: list of recipient addresses
-- `subject`: mail subject
-- `messageType`: one of `PlainText`, `Html`, or `Both`
-- `plainTextBody` and/or `htmlBody`: required according to `messageType`
+```http
+POST /api/mail/send
+Content-Type: application/json
+X-Api-Key: your-api-key
+Idempotency-Key: webshop-order-4711-confirmation
 
-The service validates:
+{
+  "fromEmail": "noreply@example.com",
+  "toEmails": ["recipient@example.com"],
+  "subject": "Test message",
+  "messageType": "Both",
+  "plainTextBody": "Hello from MailService.",
+  "htmlBody": "<p>Hello from MailService.</p>"
+}
+```
 
-1. API key
-2. Sender (`fromEmail`) exists in `MAIL_SENDER_CONFIG_JSON`
-3. Request payload contains required fields
-4. Requested `messageType` has the matching payload:
+| Header | Required | Description |
+|---|---|---|
+| `X-Api-Key` | Yes | The [API key](#api-key). `Authorization: Bearer <key>` works too. |
+| `Idempotency-Key` | Recommended | Any text of up to 200 characters that identifies this message. Applications share these keys, so start them with the name of your application. Repeating a request with the same key returns the first result and never sends the message again. Keys are remembered for 72 hours. |
+| `Prefer: respond-async` | No | Return `202` immediately instead of waiting for the result. |
 
-| `messageType` | Required payload |
-|---------------|------------------|
-| `PlainText` | `plainTextBody` |
-| `Html` | `htmlBody` |
-| `Both` | `plainTextBody` and `htmlBody` |
+| Field | Required | Description |
+|---|---|---|
+| `fromEmail` | Yes | A sender from `MAIL_SENDER_CONFIG_JSON`. |
+| `toEmails` | Yes | Up to 50 addresses. Each one gets a separate e-mail and does not see the others. Duplicates are removed. |
+| `subject` | Yes | Subject line. |
+| `messageType` | Yes | `PlainText`, `Html` or `Both`. |
+| `plainTextBody`, `htmlBody` | Depends | Required according to `messageType`. A body that was not requested is ignored. |
 
-If valid, it selects the one provider configured for the sender and sends the message through that provider.
+With `Both`, the e-mail contains the two bodies as alternatives and the recipient's program shows one of them. Treat them as **the same content in two formats**.
 
-Extra unrequested body fields are ignored. For example, when `messageType` is `PlainText`, only `plainTextBody` is delivered even if `htmlBody` is also supplied.
+### Responses
 
-### When `messageType` is `Both`
+| Status | Meaning | Repeat the request? |
+|---|---|---|
+| `200` | Accepted by the provider for every recipient. | No |
+| `202` | Stored; delivery continues. `Location` points to the status. | No |
+| `207` | Sent to some recipients only. **Check `recipients`.** | Only for the failed ones |
+| `400`, `415` | The request is invalid. | After correcting it |
+| `401`, `403` | Wrong key, or plain HTTP. | After correcting it |
+| `409` | The `Idempotency-Key` was used for a different message. | With a new key |
+| `413` | The request is larger than 10 MB. | No |
+| `422` | The provider rejected the recipient or message. | No |
+| `429` | Too many recipients per minute, or too many failed logins. | After `Retry-After` |
+| `502` | The provider refused the server's credentials or settings. | After the operator has corrected them |
+| `503` | The message was **not** accepted: the queue is full or storage failed. | After `Retry-After` |
+| `504` | `outcome_unknown`: the provider did not confirm the message. | Only if a duplicate is acceptable |
 
-The service **does not** pick only one body or concatenate them into a single blob. It passes both body formats to the selected provider. The SMTP provider uses MimeKit’s `BodyBuilder`, which produces a standard **multipart/alternative** MIME message: **both** a plain text part and an HTML part are **included in the same outgoing e-mail**.
+Successful responses describe every recipient:
 
-Recipients’ mail programs then choose what to display: clients that support HTML usually **show the HTML part**, and plain-text-only clients (or “view as plain text”) typically **show the plain text part**. You should treat the two fields as **the same content in two formats** (for example HTML newsletter plus an accessible text fallback), not as two unrelated bodies.
+```json
+{
+  "message": "Mail sent successfully.",
+  "id": "0c0f3f0e-6a53-4d0c-8f43-0f8f5a1f6f0b",
+  "status": "Sent",
+  "createdAt": "2027-01-04T09:30:00.000+00:00",
+  "recipients": [
+    {
+      "email": "recipient@example.com",
+      "status": "Sent",
+      "code": null,
+      "detail": null,
+      "providerReference": "2.0.0 Ok: queued as 4F2A91C0",
+      "attempts": 1,
+      "nextAttemptAt": null
+    }
+  ]
+}
+```
 
-If `messageType` is `PlainText` or `Html`, the message is sent with **that single requested part** only.
+`status` is `Sent`, `Pending`, `PartiallySent` or `NotSent`. A recipient is `Sent`, `Pending`, `Failed`, `Unknown` or `Expired`.
 
-## Reliability and failure handling
+Errors use the `application/problem+json` format. Use `code` in programs, and quote `traceId` when asking for support:
 
-Provider sends use a Polly retry pipeline:
+```json
+{ "title": "Bad Request", "status": 400, "detail": "Field 'subject' is required.", "code": "subject_required", "traceId": "4bf92f35..." }
+```
 
-- Applies to SMTP, Amazon SES, and Azure Email Communication Service.
-- Retries likely transient failures such as socket errors, timeouts, SMTP 4xx responses, provider throttling, HTTP 408/429, and HTTP 5xx failures.
-- Uses 3 retry attempts with exponential backoff and jitter.
-- Logs every retry attempt with provider name, retry attempt, delay, and exception.
+### `GET /api/mail/messages/{id}`
 
-Permanent failures, invalid configuration, malformed requests, and cancellation are not retried. Final send failures are logged by the provider service and by the endpoint before returning `500`.
+Returns the same description for an earlier message. Results are kept for 72 hours.
 
-The app also has a global exception handler for unexpected request failures. Those failures are logged and returned as `500` with a generic response.
+### Client examples
 
-## Configuration (.env)
+The [samples](samples/README.md) contain ready-to-run command-line clients in C#, PHP and Python, with safe repeats and status queries, and a checklist for existing clients.
 
-Place a `.env` file next to the project during local development:
+Minimal C# example:
 
-- `MailService.Api/.env`
+```csharp
+using var client = new HttpClient { BaseAddress = new Uri("https://mail.example.com"), Timeout = TimeSpan.FromSeconds(60) };
+client.DefaultRequestHeaders.Add("X-Api-Key", apiKey);
 
-When published to IIS, place the same file in the publish/content root next to `MailService.Api.dll` and `web.config`.
+using var request = new HttpRequestMessage(HttpMethod.Post, "/api/mail/send")
+{
+    Content = JsonContent.Create(new
+    {
+        fromEmail = "noreply@example.com",
+        toEmails = new[] { "recipient@example.com" },
+        subject = "Test message",
+        messageType = "PlainText",
+        plainTextBody = "Hello from MailService.",
+    }),
+};
+request.Headers.Add("Idempotency-Key", $"webshop-order-{orderId}-confirmation");
 
-The `.env` reader is line-based, so keep `MAIL_SENDER_CONFIG_JSON` on one physical line. The expanded JSON examples below are for readability only.
+using var response = await client.SendAsync(request);
+response.EnsureSuccessStatusCode(); // 207 is a success status too: check "recipients" when sending to several addresses.
+```
 
-### Configuration parameters
+## API key
 
-| Parameter | Required | Source | Description |
-|-----------|----------|--------|-------------|
-| `MAIL_SENDER_CONFIG_JSON` | Yes | `.env` | JSON object keyed by allowed sender e-mail address. Each sender config chooses exactly one delivery provider. |
-| `APPLICATIONINSIGHTS_CONNECTION_STRING` | No | `.env` or process environment | Azure Application Insights connection string used by Azure Monitor OpenTelemetry. When present, it is the only remote telemetry exporter. |
-| `ZIPKIN_ENDPOINT` | No | `.env` or process environment | Absolute URI for the Zipkin spans endpoint, for example `http://localhost:9411/api/v2/spans`. Used only when Application Insights is not configured. |
-| `OTEL_EXPORTER_ZIPKIN_ENDPOINT` | No | `.env` or process environment | Alternate Zipkin endpoint name. Used only when `ZIPKIN_ENDPOINT` is absent and Application Insights is not configured. |
+The service accepts **one key**, which all applications share. It is read at startup from the environment variable `MAIL_SENDER_API_KEY`, and only from there. Without it the service does not start.
 
-Telemetry values in `.env` override process environment variables with the same name. Sender/provider configuration is loaded from `.env` only.
+- **On IIS**, set it for the application pool only: open **IIS Manager**, select the server, then **Configuration Editor**, section `system.applicationHost/applicationPools`, choose the pool and add `MAIL_SENDER_API_KEY` to its `environmentVariables`. The [deployment script](deploy/README.md) asks for the key and does this for you.
+- **During development**, `dotnet run` and Visual Studio use `local-development-key-0001` from `Properties/launchSettings.json`.
 
-Telemetry selection rules:
+Use at least 32 random characters. The minimum is 10, without spaces. This creates a suitable key:
 
-- If `APPLICATIONINSIGHTS_CONNECTION_STRING` is present, the app sends traces/spans, metrics, and logs to Application Insights.
-- If Application Insights is absent and a Zipkin endpoint is present, the app sends OpenTelemetry traces/spans to Zipkin.
-- If both Application Insights and Zipkin are configured, only Application Insights is used.
-- If neither remote destination is configured, no remote telemetry exporter is configured.
-- In all cases, local Serilog files are written and rotated daily with 7 files retained.
+```powershell
+[guid]::NewGuid().ToString("N") + [guid]::NewGuid().ToString("N")
+```
+
+**Changing the key** means changing it in the service and in every application at the same time. In between, applications get `401`. Because the key is shared, the log identifies callers by their address only, and a leaked key can use every configured sender.
+
+## Configuration
+
+### Data directory
+
+Everything the service writes, and everything secret, is in one folder:
+
+| File | Content |
+|---|---|
+| `.env` | Senders, provider credentials and telemetry. Copy [.env.example](MailService.Api/.env.example) to start. |
+| `outbox.db*` | Messages waiting to be sent, and recent results. |
+| `logs/` | Log files. |
+
+The default is the application folder. The installer uses `C:\ProgramData\Taskscape\MailService` and restricts access to administrators and the application pool. Set `MailService:DataDirectory` to change it. The account running the service needs **Modify** permission; startup stops with a clear message if it is missing.
+
+Changes to `.env` apply within a few seconds. If a changed file is invalid, the error is logged and the previous configuration stays active. Telemetry settings and the API key require a restart.
+
+### Service settings
+
+These settings are in the `MailService` section of `appsettings.json`. To change them, add them to `appsettings.Production.json` or set environment variables such as `MailService__MaxRecipients`.
+
+| Setting | Default | Description |
+|---|---|---|
+| `DataDirectory` | application folder | See above. |
+| `RequireHttps` | `true` | Rejects API calls over plain HTTP. Always off in Development. |
+| `TrustedProxies` | none | IP addresses of reverse proxies that end HTTPS in front of the service. Needed for `RequireHttps` and for correct client addresses in that case. Not needed for IIS itself. |
+| `AllowApiKeyInBody` | `true` | Accepts the older `apiKey` body field. Turn it off once the log no longer reports applications that use it. |
+| `MaxRequestBodyBytes` | 10 MB | Request size limit. |
+| `MaxRecipients` | 50 | Recipients per request. |
+| `MaxRecipientsPerMinute` | 600 | Rate limit for all applications together. |
+| `MaxFailedLoginsPerAddressPerMinute` | 20 | Failed logins from one address before it gets `429`. Requests with the right key keep working. |
+| `SynchronousWaitSeconds` | 25 | How long a caller waits before getting `202`. |
+| `AttemptTimeoutSeconds` | 60 | Time limit for one delivery attempt. |
+| `MaxConcurrentDeliveries` | 8 | Deliveries at the same time. |
+| `MaxPendingDeliveries` | 10000 | Queue size; further messages get `503`. |
+| `RetryWindowHours` | 24 | How long temporary failures are retried. |
+| `RetentionHours` | 72 | How long results and idempotency keys are kept. At least 24. |
+
+### `.env` parameters
+
+The reader is line-based, so keep `MAIL_SENDER_CONFIG_JSON` on one physical line. Every value can also be a process environment variable; a value in `.env` wins. The API key does not belong in this file.
+
+| Parameter | Required | Description |
+|---|---|---|
+| `MAIL_SENDER_CONFIG_JSON` | Yes | JSON object keyed by allowed sender address. |
+| `APPLICATIONINSIGHTS_CONNECTION_STRING` | No | Sends traces, metrics and logs to Azure Application Insights. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | No | Sends traces and metrics to an OpenTelemetry collector. |
+| `OTEL_EXPORTER_OTLP_PROTOCOL` | No | `grpc` (default) or `http/protobuf`. For HTTP, use the collector's base address, usually port 4318. |
+| `ZIPKIN_ENDPOINT` or `OTEL_EXPORTER_ZIPKIN_ENDPOINT` | No | Deprecated. Sends traces to Zipkin. |
+
+Only one remote destination is used, in the order of the table. Local log files are always written.
 
 ### Sender configuration parameters
 
@@ -116,19 +222,19 @@ Each sender object accepts:
 | Property | Required | Description |
 |----------|----------|-------------|
 | `provider` | Yes | One of `Smtp`, `AmazonSes`, or `AzureEmailCommunicationService`. |
-| `fromName` | No | Display name used where the provider supports sender display names. |
+| `fromName` | No | Display name for SMTP and Amazon SES. Azure takes the display name from the sender resource. |
 | `smtp` | Only for `Smtp` | SMTP provider settings. Must be the only provider block when `provider` is `Smtp`. |
 | `amazonSes` | Only for `AmazonSes` | Amazon SES provider settings. Must be the only provider block when `provider` is `AmazonSes`. |
 | `azureEmailCommunicationService` | Only for `AzureEmailCommunicationService` | Azure Email Communication Service provider settings. Must be the only provider block when `provider` is `AzureEmailCommunicationService`. |
 
-Every sender must have exactly one provider block. For example, a sender cannot define both `smtp` and `amazonSes`.
+Every sender must have exactly one provider block. Unknown or misspelt property names stop the startup, because an ignored `username` would otherwise send mail without logging in.
 
 SMTP provider fields:
 
 | Property | Required | Default | Description |
 |----------|----------|---------|-------------|
 | `host` | Yes | None | SMTP host name or IP address. |
-| `port` | No | `587` | SMTP port. Startup validation rejects values less than `1`. |
+| `port` | No | `587` | SMTP port from `1` to `65535`. |
 | `enableSsl` | No | `true` | Enables TLS/SSL behavior for the SMTP connection. |
 | `username` | No | None | SMTP username. Must be provided together with `password` when authentication is required. |
 | `password` | No | None | SMTP password. Must be provided together with `username`. |
@@ -144,18 +250,21 @@ Amazon SES provider fields:
 
 Azure Email Communication Service provider fields:
 
+> **Deprecated.** Microsoft [retires Azure Communication Services, including Email](https://learn.microsoft.com/azure/communication-services/whats-new), on 30 September 2028. Do not use it for new senders. The service logs a warning at startup for every sender that still uses it.
+
+
 | Property | Required | Description |
 |----------|----------|-------------|
 | `connectionString` | Yes | Azure Communication Services connection string. Startup validates the SDK connection string shape without contacting Azure. |
 
 ### Sample `.env` file with all providers
 
-This sample configures three allowed sender addresses, one for each supported provider. It also configures Application Insights. The commented Zipkin line can be used when Application Insights is omitted.
+This sample configures three allowed sender addresses, one for each supported provider. It also configures Application Insights. The commented OTLP line can be used when Application Insights is omitted.
 
 ```env
 # MailService.Api/.env
 APPLICATIONINSIGHTS_CONNECTION_STRING=InstrumentationKey=00000000-0000-0000-0000-000000000000;IngestionEndpoint=https://example.in.applicationinsights.azure.com/
-# ZIPKIN_ENDPOINT=http://localhost:9411/api/v2/spans
+# OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317
 MAIL_SENDER_CONFIG_JSON={"smtp@example.com":{"provider":"Smtp","fromName":"Mail Service","smtp":{"host":"smtp.example.com","port":587,"enableSsl":true,"username":"smtp-user","password":"smtp-password"}},"ses@example.com":{"provider":"AmazonSes","amazonSes":{"region":"us-east-1","accessKeyId":"optional-access-key","secretAccessKey":"optional-secret-key"}},"azure@example.com":{"provider":"AzureEmailCommunicationService","azureEmailCommunicationService":{"connectionString":"endpoint=https://example.communication.azure.com/;accesskey=replace_with_access_key"}}}
 ```
 
@@ -194,7 +303,7 @@ The same `MAIL_SENDER_CONFIG_JSON` value shown as formatted JSON:
 
 Amazon SES credentials are optional in `MAIL_SENDER_CONFIG_JSON`. If `accessKeyId` and `secretAccessKey` are omitted, the AWS SDK uses its default credential chain, which is useful for hosted environments that rely on IAM roles. If one of those values is present, both must be present. `sessionToken` can also be supplied for temporary AWS credentials.
 
-Startup validates required configuration before the app begins serving requests. It fails fast and logs promptly for missing `.env`, missing sender mappings, duplicate senders, invalid sender e-mail keys, unsupported providers, multiple provider blocks for one sender, invalid SMTP host/port/auth pairs, invalid Amazon SES credential combinations, invalid Azure Email Communication Service connection string shape, and malformed telemetry endpoints.
+Startup stops with an explanation when the configuration is missing or invalid.
 
 ### SMTP-only `.env`
 
@@ -216,59 +325,67 @@ MAIL_SENDER_CONFIG_JSON={"alerts@example.com":{"provider":"AmazonSes","fromName"
 MAIL_SENDER_CONFIG_JSON={"notifications@example.com":{"provider":"AzureEmailCommunicationService","azureEmailCommunicationService":{"connectionString":"endpoint=https://example.communication.azure.com/;accesskey=replace_with_access_key"}}}
 ```
 
-### Zipkin-only `.env`
+### OpenTelemetry collector (OTLP)
 
 ```env
-ZIPKIN_ENDPOINT=http://localhost:9411/api/v2/spans
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317
 MAIL_SENDER_CONFIG_JSON={"smtp@example.com":{"provider":"Smtp","smtp":{"host":"smtp.example.com","port":587,"enableSsl":true}}}
 ```
 
-## Local logs
+## Operation
 
-The service always configures Serilog local files, regardless of remote telemetry settings:
+### Health checks
 
-- Path: `MailService.Api/logs/mailservice-*.log` during local development, or `logs/` under the published content root on IIS.
-- Rotation: daily.
-- Retention: 7 files.
+| Endpoint | Meaning |
+|---|---|
+| `/health/live` | The process answers. |
+| `/health/ready` | Messages can be stored. The body is `Degraded` when a message has been waiting for more than 15 minutes. |
 
-These files are ignored by Git.
+Both also work over plain HTTP and need no key.
 
-## API keys file
+### Metrics
 
-API keys are stored separately from `.env` in:
+| Metric | Description |
+|---|---|
+| `mail.delivery.attempt.duration` | Duration and number of attempts by `provider` and `outcome`. |
+| `mail.outbox.pending` | Deliveries waiting to be sent. |
+| `mail.requests.rejected` | Rejected requests by `code`. |
 
-- `MailService.Api/api-keys.json`
+Useful alerts: a growing `mail.outbox.pending`, and any outcome of `provider_configuration` or `outcome_unknown`.
 
-When the app starts and this file does not exist, it creates the file with ten independently generated random 10-character alphanumeric keys. Later startups reuse the same file, so those initial keys are effectively created once per machine or deployment folder.
+### Logs
 
-Sample `api-keys.json` file:
+Files are written to `logs/mailservice-<date>.log`, kept for 7 days and limited to 100 MB each. Every line contains the trace id of the request and the id of the message. Message contents, recipients and API keys are not logged by the service, but a provider's error text can contain a recipient address.
 
-```json
-{
-  "apiKeys": [
-    "A1b2C3d4E5",
-    "F6g7H8i9J0",
-    "kLmN123pQr"
-  ]
-}
-```
+Change the log level without a new build in the `Serilog:MinimumLevel` section of `appsettings.json`. Startup failures are also written to the Windows Event Log under **Application**, source **.NET Runtime**.
 
-You can add more than ten valid keys by editing the `apiKeys` array. Every key must be a unique 10-character alphanumeric value. Requests without an `apiKey`, or with a value that does not match any configured key, receive `401` with `{"message":"Access denied."}`.
+### Security limitations
 
-Startup validation rejects an existing API key file when it contains invalid JSON, an empty `apiKeys` array, duplicate keys, or any key that is not exactly 10 ASCII letters/digits.
+The SMTP provider currently accepts any TLS certificate, and `enableSsl: true` falls back to an unencrypted connection when the server does not offer TLS. Use it only with servers on a trusted network until this is changed. See F-01 and F-02 in [findings.md](findings.md).
 
-## Run
+## Development
 
 ```powershell
-cd MailService.Api
-dotnet run
+dotnet run --project MailService.Api      # https://localhost:7012 and http://localhost:5127
+dotnet test --solution MailService.slnx
 ```
 
-By default (see `Properties/launchSettings.json`) the app listens on **http://localhost:5127** and **https://localhost:7012**. Use the same base URL in your client examples.
+The tests run the whole service against local fake SMTP and HTTP servers and need no accounts or network access.
+
+`MailService.Api` contains:
+
+| Folder | Content |
+|---|---|
+| `Endpoints` | HTTP contract: authentication, validation, limits and responses. |
+| `Outbox` | Durable queue, worker, retry decisions and metrics. |
+| `Services` | One `IEmailProvider` per provider. A provider makes a single attempt and reports how it failed. |
+| `Configuration`, `Infrastructure` | Settings, key file, logging, telemetry and startup. |
+
+To publish a release, push a tag such as `v1.2.0`. The workflow tests the code, builds the deployment package and the installer with that version, and creates the GitHub release.
 
 ## Host on IIS (Windows)
 
-These steps assume a Windows machine with **IIS** acting as the reverse proxy; the ASP.NET Core **Module** (ANCM) starts your app in a worker process.
+To update an existing deployment, use the [deployment package](deploy/README.md). For a new server, use the [installer](installer/README.md), or follow these steps:
 
 ### 1. Install IIS and the .NET Hosting Bundle
 
@@ -289,30 +406,27 @@ Use any output folder you prefer; that folder becomes the IIS site’s **physica
 
 The publish output includes `web.config`, which tells IIS to forward requests to your app via ANCM.
 
-### 3. Provide configuration (`.env`)
+### 3. Prepare the data directory
 
-The app loads `.env` from its **content root**—on IIS, that is the **site’s physical path** (the publish folder), not the project folder on your dev machine.
+Create a folder such as `C:\ProgramData\Taskscape\MailService`, copy your `.env` file into it, and give access only to administrators, `SYSTEM` and the application pool identity (**Modify**). Then create `appsettings.Production.json` next to `MailService.Api.dll`:
 
-Copy a valid `.env` file into the publish directory **next to** `MailService.Api.dll` (same place as `web.config`), with `MAIL_SENDER_CONFIG_JSON` as described in [Configuration (.env)](#configuration-env).
-
-Ensure the IIS app pool identity can **read** that file (and the folder). Avoid granting broader permissions than needed.
-
-The same physical folder also holds `api-keys.json`. If it is missing, the app creates it on startup, so the IIS app pool identity needs write access for the first startup and read access afterward. To preserve API keys across redeployments, keep or copy this file with the deployment.
-
-The app also writes Serilog files under `logs/` in the same physical folder, so the IIS app pool identity needs write access to create and append those logs.
+```json
+{
+  "MailService": {
+    "DataDirectory": "C:\\ProgramData\\Taskscape\\MailService"
+  }
+}
+```
 
 ### 4. Create the app pool and site in IIS Manager
 
-1. Open **IIS Manager** → **Application Pools** → **Add Application Pool**.
-   - **Name:** e.g. `MailService.Api`.
-   - **.NET CLR version:** **No Managed Code** (ASP.NET Core runs out-of-process; the CLR setting does not load classic .NET Framework).
-   - **Managed pipeline mode:** Integrated (default).
-2. **Advanced Settings** (optional but common): set **Identity** to a dedicated account if you do not want **ApplicationPoolIdentity**.
-3. Under **Sites** → **Add Website**:
-   - **Physical path:** your publish folder (e.g. `C:\Publish\MailService.Api`).
-   - **Binding:** host name, port, and (for HTTPS) certificate as required. There is no fixed port; use **80**/**443** or another port your clients will call.
+1. Open **IIS Manager** > **Application Pools** > **Add Application Pool** and choose **.NET CLR version: No Managed Code**. The app runs inside the IIS worker process and brings its own runtime.
+2. In the pool's **Advanced Settings**, set **Start Mode** to `AlwaysRunning` and **Idle Time-out** to `0`. **Otherwise IIS stops the app when no requests arrive, and queued mail waits until the next request.**
+3. Under **Sites** > **Add Website**, choose your publish folder as the physical path and an **https** binding with a certificate.
+4. Add the [API key](#api-key) to the pool's environment variables.
+5. In the site's **Advanced Settings**, set **Preload Enabled** to `True`. This needs the IIS feature **Application Initialization**.
 
-Start the site (and ensure the app pool is started). Your API base URL is then `http://your-server/api/...` or `https://your-server/api/...` according to the binding—for example `POST https://your-server/api/mail/send`. If the app is installed under an **application** or **virtual directory** (for example `/MailService`), prefix that path: `POST https://your-server/MailService/api/mail/send`.
+If the app is installed under an application such as `/MailService`, prefix the path: `POST https://your-server/MailService/api/mail/send`.
 
 ### 5. HTTPS and firewall
 
@@ -321,109 +435,22 @@ Start the site (and ensure the app pool is started). Your API base URL is then `
 
 ### 6. If something fails
 
-- **502.5 / app won’t start:** Usually a missing runtime or bad `web.config`. Confirm the hosting bundle version matches `net10.0` and check **Event Viewer → Windows Logs → Application** for errors from **IIS AspNetCore Module** or **.NET Runtime**.
-- **401/400 from the API** when the app does run: configuration or request shape; see the REST sections above.
-- **stdout logs:** You can enable temporary stdout logging in `web.config` for the published app per [Microsoft’s ASP.NET Core IIS troubleshooting](https://learn.microsoft.com/aspnet/core/host-and-deploy/iis/logging-and-diagnostics) (disable or remove in production once resolved).
+- **500.3x or the app does not start:** open **Event Viewer > Windows Logs > Application** and look for the sources **.NET Runtime** and **IIS AspNetCore Module V2**. Common reasons are a missing `MAIL_SENDER_API_KEY` or `.env`, missing permission on the data directory and a missing hosting bundle.
+- **`403` with `https_required`:** the request arrived over plain HTTP. If a reverse proxy ends HTTPS, add its address to `TrustedProxies`.
+- **`401`:** the log shows the address of the caller and whether the key was missing or wrong.
+- **`202` instead of `200`:** the provider is slow or unavailable. The log and `GET /api/mail/messages/{id}` show the reason.
 
-Telemetry keys can be supplied through process environment variables instead of `.env`. Sender/provider configuration is still read from `.env`, so for IIS the straightforward approach is a `.env` file in the publish folder plus optional App Pool environment variables for `APPLICATIONINSIGHTS_CONNECTION_STRING`, `ZIPKIN_ENDPOINT`, or `OTEL_EXPORTER_ZIPKIN_ENDPOINT`.
+## Upgrading from the first version
 
-## Example request
+Existing `.env` files and request bodies keep working. Go through the [checklist for client applications](samples/README.md#changing-a-client-written-for-the-first-version), and check these points on the server before you upgrade:
 
-```json
-{
-  "apiKey": "A1b2C3d4E5",
-  "fromEmail": "noreply@example.com",
-  "toEmails": ["recipient@example.com"],
-  "subject": "Test message",
-  "messageType": "PlainText",
-  "plainTextBody": "Hello from MailService."
-}
-```
-
-## Calling from a .NET (C#) application
-
-Use `HttpClient` and `PostAsJsonAsync`. The snippet below uses **camelCase** property names in an anonymous type so the JSON matches what the API expects.
-
-```csharp
-using System.Net.Http.Json;
-
-const string baseUrl = "http://localhost:5127"; // or https://localhost:7012
-
-using var client = new HttpClient { BaseAddress = new Uri(baseUrl) };
-
-var payload = new
-{
-    apiKey = "A1b2C3d4E5",
-    fromEmail = "noreply@example.com",
-    toEmails = new[] { "recipient@example.com" },
-    subject = "Test message",
-    messageType = "PlainText",
-    plainTextBody = "Hello from MailService.",
-    // For messageType = "Html", provide htmlBody instead.
-    // For messageType = "Both", provide both plainTextBody and htmlBody.
-};
-
-using var response = await client.PostAsJsonAsync("/api/mail/send", payload);
-
-if (!response.IsSuccessStatusCode)
-{
-    var errorBody = await response.Content.ReadAsStringAsync();
-    throw new HttpRequestException($"Mail API returned {(int)response.StatusCode}: {errorBody}");
-}
-
-// Success: e.g. { "message": "Mail sent successfully." }
-var json = await response.Content.ReadAsStringAsync();
-```
-
-For a shared client library, you can replace the anonymous type with a class whose properties use `[JsonPropertyName("apiKey")]` (and so on) or configure `JsonSerializerOptions` with `PropertyNamingPolicy = JsonNamingPolicy.CamelCase`.
-
-## Calling from a PHP application
-
-Ready-to-run CLI senders configured for `mailservice.taskscape.com` are
-available in [C#](samples/csharp/README.md),
-[PHP](samples/php/README.md), and [Python](samples/python/README.md).
-
-Send JSON with `curl` (or any HTTP client). Encode the body with `json_encode` and set `Content-Type: application/json`.
-
-```php
-<?php
-
-$baseUrl = 'http://localhost:5127'; // or https://localhost:7012
-$url = rtrim($baseUrl, '/') . '/api/mail/send';
-
-$payload = [
-    'apiKey' => 'A1b2C3d4E5',
-    'fromEmail' => 'noreply@example.com',
-    'toEmails' => ['recipient@example.com'],
-    'subject' => 'Test message',
-    'messageType' => 'PlainText',
-    'plainTextBody' => 'Hello from MailService.',
-    // For messageType = 'Html', provide htmlBody instead.
-    // For messageType = 'Both', provide both plainTextBody and htmlBody.
-];
-
-$ch = curl_init($url);
-curl_setopt_array($ch, [
-    CURLOPT_POST => true,
-    CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
-    CURLOPT_POSTFIELDS => json_encode($payload, JSON_THROW_ON_ERROR),
-    CURLOPT_RETURNTRANSFER => true,
-]);
-
-$responseBody = curl_exec($ch);
-if ($responseBody === false) {
-    throw new RuntimeException('cURL error: ' . curl_error($ch));
-}
-
-$status = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-curl_close($ch);
-
-if ($status < 200 || $status >= 300) {
-    throw new RuntimeException("Mail API returned HTTP $status: $responseBody");
-}
-
-// Success: e.g. {"message":"Mail sent successfully."}
-echo $responseBody;
-```
-
-If you use **Guzzle**, the same payload can be sent with `POST $url, ['json' => $payload]`.
+| Change | What to do |
+|---|---|
+| There is one API key, in the environment variable `MAIL_SENDER_API_KEY`. The key file of the first version is not read any more. | Set the variable before you upgrade. Give every application that key. Delete the old key file after the upgrade. |
+| Plain HTTP is rejected. | Move clients to HTTPS, or set `MailService:RequireHttps` to `false`. |
+| `202` and `207` are new success answers. | `202` means the message will still be sent; do not repeat it. Clients that send to several recipients should check `recipients`. |
+| Error bodies are `application/problem+json`. | Only matters to clients that parse error texts. Failures that used to be `500` now have specific codes. |
+| Every recipient gets a separate e-mail. | Recipients no longer see each other or reply to all. |
+| `.env` is checked more strictly. | Unknown properties, invalid ports and invalid regions stop the startup. Run the new version once with your `.env` before you upgrade production. |
+| Queued mail needs a running app. | Set the idle time-out to `0` as described for IIS. The deployment script and the installer do this. |
+| `appsettings.json` and `web.config` are no longer overwritten by the installer. | Your changes stay. New settings use their defaults. |

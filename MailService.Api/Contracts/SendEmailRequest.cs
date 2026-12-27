@@ -3,37 +3,37 @@ namespace MailService.Api.Contracts;
 public sealed class SendEmailRequest
 {
     /// <summary>
-    /// API key required for authenticating send requests against the machine-local API key file before sender/provider resolution occurs.
+    /// Older way to send the API key. New clients use the X-Api-Key header.
     /// </summary>
-    public string ApiKey { get; init; } = string.Empty;
+    public string? ApiKey { get; init; }
 
     /// <summary>
-    /// Sender address required from clients; the service validates this value against configured sender/provider mappings.
+    /// Sender address; must be configured on the server.
     /// </summary>
-    public string FromEmail { get; init; } = string.Empty;
+    public string? FromEmail { get; init; }
 
     /// <summary>
-    /// Subject required by every configured provider implementation.
+    /// Subject line.
     /// </summary>
-    public string Subject { get; init; } = string.Empty;
+    public string? Subject { get; init; }
 
     /// <summary>
-    /// Requested body delivery mode; must be PlainText, Html, or Both so payload validation is explicit.
+    /// PlainText, Html or Both.
     /// </summary>
-    public string MessageType { get; init; } = string.Empty;
+    public string? MessageType { get; init; }
 
     /// <summary>
-    /// Recipient addresses delivered through the provider selected for FromEmail.
+    /// Recipient addresses. Every recipient receives a separate e-mail and does not see the others.
     /// </summary>
-    public IReadOnlyList<string> ToEmails { get; init; } = Array.Empty<string>();
+    public IReadOnlyList<string?>? ToEmails { get; init; }
 
     /// <summary>
-    /// Plain text body required when MessageType is PlainText or Both.
+    /// Plain text body, required when MessageType is PlainText or Both.
     /// </summary>
     public string? PlainTextBody { get; init; }
 
     /// <summary>
-    /// HTML body required when MessageType is Html or Both.
+    /// HTML body, required when MessageType is Html or Both.
     /// </summary>
     public string? HtmlBody { get; init; }
 }

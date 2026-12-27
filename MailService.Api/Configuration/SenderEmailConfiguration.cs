@@ -8,7 +8,7 @@ public sealed class SenderEmailConfiguration
     /// <summary>
     /// Provider discriminator; validation uses it to ensure the sender has exactly one matching provider configuration.
     /// </summary>
-    public string Provider { get; init; } = string.Empty;
+    public EmailProviderKind? Provider { get; init; }
 
     /// <summary>
     /// Optional display name for providers that support sender display names while keeping the e-mail address as the map key.

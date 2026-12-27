@@ -1,21 +1,28 @@
-using System.Net.Mail;
 using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
+using Amazon;
 using Azure.Communication.Email;
 using MailService.Api.Configuration;
 
 namespace MailService.Api.Infrastructure;
 
-public static class EnvFileReader
+public static partial class EnvFileReader
 {
     private const string ApplicationInsightsConnectionStringKey = "APPLICATIONINSIGHTS_CONNECTION_STRING";
     private const string MailSenderConfigJsonKey = "MAIL_SENDER_CONFIG_JSON";
+    private const string OtlpEndpointKey = "OTEL_EXPORTER_OTLP_ENDPOINT";
+    private const string OtlpProtocolKey = "OTEL_EXPORTER_OTLP_PROTOCOL";
     private const string OpenTelemetryZipkinEndpointKey = "OTEL_EXPORTER_ZIPKIN_ENDPOINT";
     private const string ZipkinEndpointKey = "ZIPKIN_ENDPOINT";
 
     private static readonly JsonSerializerOptions SenderConfigurationSerializerOptions = new()
     {
         // Reason: operators should not need to match C# property casing exactly when editing .env JSON by hand.
-        PropertyNameCaseInsensitive = true
+        PropertyNameCaseInsensitive = true,
+        // A misspelt "username" would otherwise be ignored and the service would send without logging in.
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
+        Converters = { new JsonStringEnumConverter(allowIntegerValues: false) }
     };
 
     /// <summary>
@@ -26,17 +33,13 @@ public static class EnvFileReader
     /// <exception cref="InvalidOperationException">Thrown when required keys are missing or invalid.</exception>
     public static SecretConfiguration Load(string path)
     {
-        if (!File.Exists(path))
-        {
-            throw new InvalidOperationException($"Missing .env file at '{path}'.");
-        }
+        var warnings = new List<string>();
+        var entries = ParseEnv(path, warnings);
 
-        var entries = ParseEnv(path);
-
-        if (!entries.TryGetValue(MailSenderConfigJsonKey, out var senderConfigJson) || string.IsNullOrWhiteSpace(senderConfigJson))
-        {
-            throw new InvalidOperationException($"Missing required {MailSenderConfigJsonKey} value in .env.");
-        }
+        var senderConfigJson = ReadOptionalValue(entries, MailSenderConfigJsonKey)
+            ?? throw new InvalidOperationException(File.Exists(path)
+                ? $"Missing required {MailSenderConfigJsonKey} value in '{path}' or the process environment."
+                : $"Missing .env file at '{path}', and {MailSenderConfigJsonKey} is not set in the process environment.");
 
         var senderByEmail = DeserializeSenderConfigurations(senderConfigJson);
         if (senderByEmail.Count == 0)
@@ -44,29 +47,48 @@ public static class EnvFileReader
             throw new InvalidOperationException($"{MailSenderConfigJsonKey} must contain at least one sender mapping.");
         }
 
-        foreach (var pair in senderByEmail)
+        foreach (var (senderEmail, configuration) in senderByEmail)
         {
-            ValidateSenderConfiguration(pair.Key, pair.Value);
+            ValidateSenderConfiguration(senderEmail, configuration);
+            if (configuration.Provider == EmailProviderKind.AzureEmailCommunicationService)
+            {
+                warnings.Add(
+                    $"Sender '{senderEmail}' uses Azure Communication Services Email, which Microsoft retires on 30 September 2028. Plan a move to another provider.");
+            }
+        }
+
+        var telemetry = ReadTelemetryConfiguration(entries);
+        if (telemetry.ZipkinEndpoint is not null)
+        {
+            warnings.Add($"The Zipkin exporter is deprecated. Use {OtlpEndpointKey} instead; Zipkin itself accepts OTLP through an OpenTelemetry collector.");
         }
 
         return new SecretConfiguration
         {
             SenderByEmail = senderByEmail,
-            Telemetry = ReadTelemetryConfiguration(entries)
+            Telemetry = telemetry,
+            Warnings = warnings
         };
     }
 
     /// <summary>
     /// Parses key=value lines from an .env file while skipping comments.
     /// </summary>
-    /// <param name="path">Absolute path to .env file.</param>
+    /// <param name="path">Absolute path to .env file; a missing file yields no entries.</param>
+    /// <param name="warnings">Receives a message for every ignored or repeated line.</param>
     /// <returns>Case-insensitive dictionary containing .env keys.</returns>
-    private static Dictionary<string, string> ParseEnv(string path)
+    private static Dictionary<string, string> ParseEnv(string path, List<string> warnings)
     {
         var dictionary = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (!File.Exists(path))
+        {
+            return dictionary;
+        }
 
+        var lineNumber = 0;
         foreach (var rawLine in File.ReadLines(path))
         {
+            lineNumber++;
             var line = rawLine.Trim();
             if (line.Length == 0 || line.StartsWith('#'))
             {
@@ -76,6 +98,8 @@ public static class EnvFileReader
             var separatorIndex = line.IndexOf('=');
             if (separatorIndex < 1)
             {
+                // Only the line number is reported, because the content may be part of a broken-up secret.
+                warnings.Add($"Line {lineNumber} of '{path}' is ignored because it is not in KEY=value format.");
                 continue;
             }
 
@@ -86,6 +110,11 @@ public static class EnvFileReader
             if (value.Length >= 2 && value.StartsWith('"') && value.EndsWith('"'))
             {
                 value = value[1..^1];
+            }
+
+            if (dictionary.ContainsKey(key))
+            {
+                warnings.Add($"Line {lineNumber} of '{path}' sets {key} again; the last value is used.");
             }
 
             dictionary[key] = value;
@@ -103,21 +132,32 @@ public static class EnvFileReader
     private static TelemetryConfiguration ReadTelemetryConfiguration(IReadOnlyDictionary<string, string> entries)
     {
         var applicationInsightsConnectionString = ReadOptionalValue(entries, ApplicationInsightsConnectionStringKey);
-        var zipkinEndpointValue = ReadOptionalValue(entries, ZipkinEndpointKey, OpenTelemetryZipkinEndpointKey);
-
-        Uri? zipkinEndpoint = null;
-        if (!string.IsNullOrWhiteSpace(zipkinEndpointValue) &&
-            !Uri.TryCreate(zipkinEndpointValue, UriKind.Absolute, out zipkinEndpoint))
-        {
-            throw new InvalidOperationException(
-                $"{ZipkinEndpointKey} or {OpenTelemetryZipkinEndpointKey} must be an absolute URI when configured.");
-        }
 
         return new TelemetryConfiguration
         {
             ApplicationInsightsConnectionString = applicationInsightsConnectionString,
-            ZipkinEndpoint = zipkinEndpoint
+            OtlpEndpoint = ReadOptionalHttpUri(entries, OtlpEndpointKey),
+            OtlpOverHttp = ReadOptionalValue(entries, OtlpProtocolKey) switch
+            {
+                null or "grpc" => false,
+                "http/protobuf" => true,
+                _ => throw new InvalidOperationException($"{OtlpProtocolKey} must be 'grpc' or 'http/protobuf'.")
+            },
+            ZipkinEndpoint = ReadOptionalHttpUri(entries, ZipkinEndpointKey, OpenTelemetryZipkinEndpointKey)
         };
+    }
+
+    private static Uri? ReadOptionalHttpUri(IReadOnlyDictionary<string, string> entries, params string[] keys)
+    {
+        var value = ReadOptionalValue(entries, keys);
+        if (value is null)
+        {
+            return null;
+        }
+
+        return Uri.TryCreate(value, UriKind.Absolute, out var uri) && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
+            ? uri
+            : throw new InvalidOperationException($"{string.Join(" or ", keys)} must be an absolute http or https URI.");
     }
 
     /// <summary>
@@ -154,7 +194,7 @@ public static class EnvFileReader
     /// <exception cref="InvalidOperationException">Thrown when the sender JSON is malformed or contains duplicate senders.</exception>
     private static Dictionary<string, SenderEmailConfiguration> DeserializeSenderConfigurations(string senderConfigJson)
     {
-        using var document = JsonDocument.Parse(senderConfigJson);
+        using var document = ParseSenderJson(senderConfigJson);
         if (document.RootElement.ValueKind != JsonValueKind.Object)
         {
             throw new InvalidOperationException($"{MailSenderConfigJsonKey} must be a JSON object keyed by sender e-mail.");
@@ -175,16 +215,40 @@ public static class EnvFileReader
                 throw new InvalidOperationException($"{MailSenderConfigJsonKey} contains duplicate configuration for sender '{senderEmail}'.");
             }
 
-            var senderConfiguration = senderProperty.Value.Deserialize<SenderEmailConfiguration>(SenderConfigurationSerializerOptions);
-            if (senderConfiguration is null)
-            {
-                throw new InvalidOperationException($"{MailSenderConfigJsonKey} contains an invalid configuration for sender '{senderEmail}'.");
-            }
-
-            senderByEmail.Add(senderEmail, senderConfiguration);
+            senderByEmail.Add(senderEmail, DeserializeSender(senderEmail, senderProperty.Value));
         }
 
         return senderByEmail;
+    }
+
+    private static JsonDocument ParseSenderJson(string senderConfigJson)
+    {
+        try
+        {
+            return JsonDocument.Parse(senderConfigJson);
+        }
+        catch (JsonException ex)
+        {
+            throw new InvalidOperationException(
+                $"{MailSenderConfigJsonKey} is not valid JSON near character {ex.BytePositionInLine + 1}. The whole value must be on one line.",
+                ex);
+        }
+    }
+
+    private static SenderEmailConfiguration DeserializeSender(string senderEmail, JsonElement value)
+    {
+        try
+        {
+            return value.Deserialize<SenderEmailConfiguration>(SenderConfigurationSerializerOptions)
+                ?? throw new InvalidOperationException($"{MailSenderConfigJsonKey} contains an empty configuration for sender '{senderEmail}'.");
+        }
+        catch (JsonException ex)
+        {
+            throw new InvalidOperationException(
+                $"{MailSenderConfigJsonKey} has an unknown or invalid setting for sender '{senderEmail}' at '{ex.Path}'. " +
+                $"Supported providers: {string.Join(", ", Enum.GetNames<EmailProviderKind>())}.",
+                ex);
+        }
     }
 
     /// <summary>
@@ -195,26 +259,14 @@ public static class EnvFileReader
     /// <exception cref="InvalidOperationException">Thrown when a required field is missing.</exception>
     private static void ValidateSenderConfiguration(string keyEmail, SenderEmailConfiguration configuration)
     {
-        if (string.IsNullOrWhiteSpace(keyEmail))
-        {
-            throw new InvalidOperationException("Sender mapping key must be a non-empty e-mail address.");
-        }
-
-        if (!IsValidEmailAddress(keyEmail))
+        if (!EmailAddressValidator.IsValid(keyEmail))
         {
             throw new InvalidOperationException($"Sender mapping key '{keyEmail}' must be a valid e-mail address.");
         }
 
-        if (string.IsNullOrWhiteSpace(configuration.Provider))
+        if (configuration.Provider is null)
         {
             throw new InvalidOperationException($"Provider is required for sender '{keyEmail}'.");
-        }
-
-        if (!EmailProviderNames.IsKnown(configuration.Provider))
-        {
-            throw new InvalidOperationException(
-                $"Provider '{configuration.Provider}' is not supported for sender '{keyEmail}'. " +
-                $"Supported providers: {EmailProviderNames.Smtp}, {EmailProviderNames.AmazonSes}, {EmailProviderNames.AzureEmailCommunicationService}.");
         }
 
         var configuredProviderCount =
@@ -228,19 +280,18 @@ public static class EnvFileReader
             throw new InvalidOperationException($"Sender '{keyEmail}' must configure exactly one provider block.");
         }
 
-        if (string.Equals(configuration.Provider, EmailProviderNames.Smtp, StringComparison.OrdinalIgnoreCase))
+        switch (configuration.Provider)
         {
-            ValidateSmtpConfiguration(keyEmail, configuration.Smtp);
-            return;
+            case EmailProviderKind.Smtp:
+                ValidateSmtpConfiguration(keyEmail, configuration.Smtp);
+                break;
+            case EmailProviderKind.AmazonSes:
+                ValidateAmazonSesConfiguration(keyEmail, configuration.AmazonSes);
+                break;
+            default:
+                ValidateAzureEmailCommunicationServiceConfiguration(keyEmail, configuration.AzureEmailCommunicationService);
+                break;
         }
-
-        if (string.Equals(configuration.Provider, EmailProviderNames.AmazonSes, StringComparison.OrdinalIgnoreCase))
-        {
-            ValidateAmazonSesConfiguration(keyEmail, configuration.AmazonSes);
-            return;
-        }
-
-        ValidateAzureEmailCommunicationServiceConfiguration(keyEmail, configuration.AzureEmailCommunicationService);
     }
 
     /// <summary>
@@ -253,7 +304,7 @@ public static class EnvFileReader
     {
         if (configuration is null)
         {
-            throw new InvalidOperationException($"Sender '{keyEmail}' uses provider {EmailProviderNames.Smtp} but has no smtp configuration.");
+            throw new InvalidOperationException($"Sender '{keyEmail}' uses provider {EmailProviderKind.Smtp} but has no smtp configuration.");
         }
 
         if (string.IsNullOrWhiteSpace(configuration.Host))
@@ -261,9 +312,9 @@ public static class EnvFileReader
             throw new InvalidOperationException($"SMTP host is required for sender '{keyEmail}'.");
         }
 
-        if (configuration.Port <= 0)
+        if (configuration.Port is < 1 or > 65535)
         {
-            throw new InvalidOperationException($"SMTP port must be greater than zero for sender '{keyEmail}'.");
+            throw new InvalidOperationException($"SMTP port must be between 1 and 65535 for sender '{keyEmail}'.");
         }
 
         if (Uri.CheckHostName(configuration.Host) == UriHostNameType.Unknown)
@@ -289,12 +340,19 @@ public static class EnvFileReader
     {
         if (configuration is null)
         {
-            throw new InvalidOperationException($"Sender '{keyEmail}' uses provider {EmailProviderNames.AmazonSes} but has no amazonSes configuration.");
+            throw new InvalidOperationException($"Sender '{keyEmail}' uses provider {EmailProviderKind.AmazonSes} but has no amazonSes configuration.");
         }
 
         if (string.IsNullOrWhiteSpace(configuration.Region))
         {
             throw new InvalidOperationException($"Amazon SES region is required for sender '{keyEmail}'.");
+        }
+
+        // The naming pattern keeps regions working that are newer than the installed AWS SDK.
+        if (RegionEndpoint.EnumerableAllRegions.All(region => region.SystemName != configuration.Region) &&
+            !AwsRegionPattern().IsMatch(configuration.Region))
+        {
+            throw new InvalidOperationException($"Amazon SES region '{configuration.Region}' is not an AWS region name for sender '{keyEmail}'.");
         }
 
         var hasAccessKey = !string.IsNullOrWhiteSpace(configuration.AccessKeyId);
@@ -323,7 +381,7 @@ public static class EnvFileReader
         if (configuration is null)
         {
             throw new InvalidOperationException(
-                $"Sender '{keyEmail}' uses provider {EmailProviderNames.AzureEmailCommunicationService} but has no azureEmailCommunicationService configuration.");
+                $"Sender '{keyEmail}' uses provider {EmailProviderKind.AzureEmailCommunicationService} but has no azureEmailCommunicationService configuration.");
         }
 
         if (string.IsNullOrWhiteSpace(configuration.ConnectionString))
@@ -344,21 +402,6 @@ public static class EnvFileReader
         }
     }
 
-    /// <summary>
-    /// Performs basic e-mail address validation for sender configuration keys.
-    /// </summary>
-    /// <param name="emailAddress">E-mail address to validate.</param>
-    /// <returns>True when the address can be parsed without rewriting it.</returns>
-    private static bool IsValidEmailAddress(string emailAddress)
-    {
-        try
-        {
-            var parsedAddress = new MailAddress(emailAddress);
-            return string.Equals(parsedAddress.Address, emailAddress, StringComparison.OrdinalIgnoreCase);
-        }
-        catch (FormatException)
-        {
-            return false;
-        }
-    }
+    [GeneratedRegex("^[a-z]{2}(-[a-z]+)+-[0-9]$")]
+    private static partial Regex AwsRegionPattern();
 }

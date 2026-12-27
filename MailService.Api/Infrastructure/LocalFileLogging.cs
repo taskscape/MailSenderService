@@ -1,33 +1,56 @@
+using System.Globalization;
 using Serilog;
+using Serilog.Core;
+using Serilog.Debugging;
 using Serilog.Events;
+using Serilog.Extensions.Logging;
 
 namespace MailService.Api.Infrastructure;
 
 public static class LocalFileLogging
 {
+    private const long MaxFileSizeBytes = 100 * 1024 * 1024;
+    private const int MaxFileCount = 50;
+    private const string OutputTemplate =
+        "{Timestamp:yyyy-MM-dd HH:mm:ss.fff zzz} [{Level:u3}] [trace:{TraceId}] [message:{MessageId}] {Message:lj}{NewLine}{Exception}";
+
+    private static readonly TimeSpan Retention = TimeSpan.FromDays(7);
+
     /// <summary>
-    /// Creates the Serilog logger used for local diagnostics regardless of remote telemetry configuration.
+    /// Creates the application logger. Files are always written; other destinations are added through <paramref name="providers"/>.
     /// </summary>
-    /// <param name="environment">Host environment used to place log files under the app content root.</param>
-    /// <returns>Configured Serilog logger.</returns>
-    public static Serilog.ILogger CreateLogger(IHostEnvironment environment)
+    /// <param name="environment">Host environment that supplies the application and environment names.</param>
+    /// <param name="configuration">Application configuration; its optional "Serilog" section overrides the default levels.</param>
+    /// <param name="logDirectory">Folder for the rolling log files.</param>
+    /// <param name="providers">Receives events for remote exporters such as Application Insights.</param>
+    public static Logger CreateLogger(
+        IHostEnvironment environment,
+        IConfiguration configuration,
+        string logDirectory,
+        LoggerProviderCollection providers)
     {
-        var logDirectory = Path.Combine(environment.ContentRootPath, "logs");
-        var logFilePath = Path.Combine(logDirectory, "mailservice-.log");
+        // Without this, a full disk or a missing permission stops file logging silently.
+        SelfLog.Enable(message => Console.Error.WriteLine($"Logging failure: {message}"));
 
         return new LoggerConfiguration()
             .MinimumLevel.Information()
-            // Reason: reduce framework noise in local rolling files while keeping application logs at Information.
             .MinimumLevel.Override("Microsoft.AspNetCore", LogEventLevel.Warning)
+            .MinimumLevel.Override("Azure", LogEventLevel.Warning)
+            .ReadFrom.Configuration(configuration)
             .Enrich.FromLogContext()
             .Enrich.WithProperty("Application", environment.ApplicationName)
             .Enrich.WithProperty("Environment", environment.EnvironmentName)
-            .WriteTo.Console()
+            .WriteTo.Console(formatProvider: CultureInfo.InvariantCulture)
+            .WriteTo.Providers(providers)
             .WriteTo.File(
-                logFilePath,
+                Path.Combine(logDirectory, "mailservice-.log"),
+                outputTemplate: OutputTemplate,
+                formatProvider: CultureInfo.InvariantCulture,
                 rollingInterval: RollingInterval.Day,
-                retainedFileCountLimit: 7,
                 rollOnFileSizeLimit: true,
+                fileSizeLimitBytes: MaxFileSizeBytes,
+                retainedFileCountLimit: MaxFileCount,
+                retainedFileTimeLimit: Retention,
                 shared: true,
                 flushToDiskInterval: TimeSpan.FromSeconds(1))
             .CreateLogger();

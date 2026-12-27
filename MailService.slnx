@@ -1,3 +1,4 @@
 <Solution>
   <Project Path="MailService.Api/MailService.Api.csproj" />
+  <Project Path="MailService.Api.Tests/MailService.Api.Tests.csproj" />
 </Solution>

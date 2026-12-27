@@ -1,17 +1,18 @@
 using Azure.Monitor.OpenTelemetry.AspNetCore;
 using MailService.Api.Configuration;
+using MailService.Api.Outbox;
+using OpenTelemetry;
+using OpenTelemetry.Exporter;
+using OpenTelemetry.Metrics;
 using OpenTelemetry.Resources;
 using OpenTelemetry.Trace;
 
 namespace MailService.Api.Infrastructure;
 
-// Reason: Zipkin support is intentionally retained for existing deployments even though the exporter is deprecated upstream.
-#pragma warning disable CS0618
-
 public static class TelemetryServiceCollectionExtensions
 {
     /// <summary>
-    /// Configures remote telemetry from optional configuration, preferring Application Insights over Zipkin when both are present.
+    /// Configures the one remote telemetry destination: Application Insights, then OTLP, then Zipkin.
     /// </summary>
     /// <param name="services">Service collection to configure.</param>
     /// <param name="environment">Host environment used for OpenTelemetry resource metadata.</param>
@@ -24,47 +25,39 @@ public static class TelemetryServiceCollectionExtensions
     {
         if (telemetryConfiguration.HasApplicationInsights)
         {
-            // Reason: Azure Monitor exports traces, spans, metrics, and logs to Application Insights and must win over Zipkin when both exist.
-            services
-                .AddOpenTelemetry()
-                .ConfigureResource(resource => ConfigureServiceResource(resource, environment))
-                .UseAzureMonitor(options =>
-                {
-                    options.ConnectionString = telemetryConfiguration.ApplicationInsightsConnectionString;
-                });
-
-            return services;
+            // Azure Monitor exports traces, metrics and logs. Logs reach it through Serilog's provider sink.
+            AddOpenTelemetry(services, environment)
+                .UseAzureMonitor(options => options.ConnectionString = telemetryConfiguration.ApplicationInsightsConnectionString);
         }
-
-        if (telemetryConfiguration.ZipkinEndpoint is not null)
+        else if (telemetryConfiguration.OtlpEndpoint is not null)
         {
-            // Reason: Zipkin is only a trace/span backend, so local Serilog files remain the log destination in this mode.
-            services
-                .AddOpenTelemetry()
-                .ConfigureResource(resource => ConfigureServiceResource(resource, environment))
-                .WithTracing(tracing => tracing
-                    .AddAspNetCoreInstrumentation()
-                    .AddHttpClientInstrumentation()
-                    .AddZipkinExporter(options =>
-                    {
-                        options.Endpoint = telemetryConfiguration.ZipkinEndpoint;
-                    }));
+            WithRequestTracing(AddOpenTelemetry(services, environment))
+                .UseOtlpExporter(
+                    telemetryConfiguration.OtlpOverHttp ? OtlpExportProtocol.HttpProtobuf : OtlpExportProtocol.Grpc,
+                    telemetryConfiguration.OtlpEndpoint);
+        }
+        else if (telemetryConfiguration.ZipkinEndpoint is not null)
+        {
+            WithRequestTracing(AddOpenTelemetry(services, environment))
+#pragma warning disable CS0618 // Kept for existing deployments; startup logs a deprecation warning.
+                .WithTracing(tracing => tracing.AddZipkinExporter(options => options.Endpoint = telemetryConfiguration.ZipkinEndpoint));
+#pragma warning restore CS0618
         }
 
         return services;
     }
 
-    /// <summary>
-    /// Adds stable service identity metadata to every OpenTelemetry signal.
-    /// </summary>
-    /// <param name="resourceBuilder">OpenTelemetry resource builder.</param>
-    /// <param name="environment">Host environment used to name the service instance.</param>
-    private static void ConfigureServiceResource(ResourceBuilder resourceBuilder, IHostEnvironment environment)
-    {
-        resourceBuilder.AddService(
-            serviceName: environment.ApplicationName,
-            serviceInstanceId: Environment.MachineName);
-    }
-}
+    private static OpenTelemetryBuilder AddOpenTelemetry(IServiceCollection services, IHostEnvironment environment) =>
+        services
+            .AddOpenTelemetry()
+            .ConfigureResource(resource => resource.AddService(
+                serviceName: environment.ApplicationName,
+                serviceInstanceId: Environment.MachineName))
+            .WithTracing(tracing => tracing.AddSource(MailTelemetry.Name))
+            .WithMetrics(metrics => metrics.AddMeter(MailTelemetry.Name));
 
-#pragma warning restore CS0618
+    private static OpenTelemetryBuilder WithRequestTracing(OpenTelemetryBuilder builder) =>
+        builder.WithTracing(tracing => tracing
+            .AddAspNetCoreInstrumentation()
+            .AddHttpClientInstrumentation());
+}

@@ -1,13 +1,37 @@
-@MailService.Api_HostAddress = http://localhost:5127
+@host = https://localhost:7012
+@apiKey = one_key_from_api_keys_json
 
-POST {{MailService.Api_HostAddress}}/api/mail/send
+### Send and wait for the result
+POST {{host}}/api/mail/send
 Content-Type: application/json
+X-Api-Key: {{apiKey}}
+Idempotency-Key: {{$guid}}
 
 {
-  "apiKey": "one_key_from_api_keys_json",
   "fromEmail": "noreply@example.com",
   "toEmails": ["recipient@example.com"],
   "subject": "Test message",
   "messageType": "PlainText",
   "plainTextBody": "Hello from MailService."
 }
+
+### Send in the background
+POST {{host}}/api/mail/send
+Content-Type: application/json
+X-Api-Key: {{apiKey}}
+Prefer: respond-async
+
+{
+  "fromEmail": "noreply@example.com",
+  "toEmails": ["recipient@example.com"],
+  "subject": "Test message",
+  "messageType": "PlainText",
+  "plainTextBody": "Hello from MailService."
+}
+
+### Status of a message
+GET {{host}}/api/mail/messages/00000000-0000-0000-0000-000000000000
+X-Api-Key: {{apiKey}}
+
+### Health
+GET {{host}}/health/ready

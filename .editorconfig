@@ -1,0 +1,31 @@
+root = true
+
+[*]
+charset = utf-8
+indent_style = space
+indent_size = 4
+insert_final_newline = true
+trim_trailing_whitespace = true
+
+[*.{json,yml,yaml,csproj,props,slnx,md}]
+indent_size = 2
+
+[*.md]
+trim_trailing_whitespace = false
+
+[installer/*.{iss,ps1}]
+indent_style = tab
+
+[*.cs]
+csharp_style_namespace_declarations = file_scoped:warning
+dotnet_sort_system_directives_first = true
+
+# LoggerMessage delegates and argument guards only pay off on hot paths; this service logs a few lines per request.
+dotnet_diagnostic.CA1848.severity = none
+dotnet_diagnostic.CA1873.severity = none
+
+[MailService.Api.Tests/**.cs]
+# xUnit test names use underscores.
+dotnet_diagnostic.CA1707.severity = none
+# Tests run without a synchronization context.
+dotnet_diagnostic.CA2007.severity = none

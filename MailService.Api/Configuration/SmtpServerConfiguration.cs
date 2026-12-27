@@ -8,7 +8,7 @@ public sealed class SmtpServerConfiguration
     public string Host { get; init; } = string.Empty;
 
     /// <summary>
-    /// SMTP port for this provider; validation rejects non-positive values to fail fast on unusable sender configuration.
+    /// SMTP port for this provider; validation rejects values outside 1-65535 to fail fast on unusable sender configuration.
     /// </summary>
     public int Port { get; init; } = 587;
 

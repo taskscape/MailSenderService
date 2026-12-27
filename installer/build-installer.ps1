@@ -16,6 +16,10 @@
 	Optional RID for a self-contained/ framework-dependent publish (e.g. win-x64).
 	Leave empty for a framework-dependent, portable publish.
 
+.PARAMETER Version
+	Version for the application and the installer, for example 1.2.0. The release
+	workflow derives it from the Git tag.
+
 .PARAMETER IsccPath
 	Full path to ISCC.exe. If omitted, common install locations are probed.
 
@@ -27,6 +31,8 @@
 param(
 	[string]$Configuration = "Release",
 	[string]$Runtime = "",
+	[ValidatePattern('^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$')]
+	[string]$Version = "0.0.0-local",
 	[string]$IsccPath = ""
 )
 
@@ -43,6 +49,7 @@ $outputDir   = Join-Path $scriptDir "Output"
 Write-Host "Repository root : $repoRoot"
 Write-Host "Project         : $projectPath"
 Write-Host "Publish folder  : $publishDir"
+Write-Host "Version         : $Version"
 
 if (-not (Test-Path $projectPath)) {
 	throw "Cannot find project at '$projectPath'."
@@ -60,7 +67,8 @@ Write-Host "Publishing application ($Configuration)..."
 $publishArgs = @(
 	"publish", $projectPath,
 	"-c", $Configuration,
-	"-o", $publishDir
+	"-o", $publishDir,
+	"-p:Version=$Version"
 )
 if ($Runtime -ne "") {
 	$publishArgs += @("-r", $Runtime, "--self-contained", "false")
@@ -104,7 +112,7 @@ Write-Host "Using InnoSetup compiler: $iscc"
 # --- 4. Compile the installer ---------------------------------------------------------
 New-Item -ItemType Directory -Path $outputDir -Force | Out-Null
 Write-Host "Compiling installer..."
-& $iscc "/DPublishDir=$publishDir" "/DOutputDir=$outputDir" $issFile
+& $iscc "/DPublishDir=$publishDir" "/DOutputDir=$outputDir" "/DAppVersion=$Version" $issFile
 if ($LASTEXITCODE -ne 0) {
 	throw "InnoSetup compilation failed with exit code $LASTEXITCODE."
 }
